@@ -12,11 +12,24 @@ class Settings(BaseSettings):
     github_app_private_key: str | None = None
     github_app_private_key_path: str | None = None
     github_state_secret: str | None = None
+    github_webhook_secret: str | None = None
     app_base_url: str = "http://localhost:8000"
     issue_poll_interval_seconds: int = Field(default=300, ge=30, le=86400)
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-20b"
     groq_timeout_seconds: int = Field(default=90, ge=10, le=300)
+    sandbox_python_image: str = "autonomusgithubagent-api"
+    sandbox_node_image: str = "node:20-alpine"
+    sandbox_go_image: str = "golang:1.23-alpine"
+    sandbox_rust_image: str = "rust:1.82-slim"
+    sandbox_memory_limit: str = "1g"
+    sandbox_cpu_limit: float = Field(default=1.0, ge=0.25, le=4.0)
+    sandbox_process_limit: int = Field(default=128, ge=16, le=512)
+
+    @property
+    def sandbox_images(self) -> dict[str, str]:
+        return {"python": self.sandbox_python_image, "node": self.sandbox_node_image,
+                "go": self.sandbox_go_image, "rust": self.sandbox_rust_image}
 
     @property
     def github_app_configured(self) -> bool:

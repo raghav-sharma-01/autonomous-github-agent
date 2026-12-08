@@ -18,6 +18,7 @@ export const api = {
   agentStatus: () => request('/api/v1/agents/status'),
   issues: (query = 'limit=200') => request(`/api/v1/issues${query ? `?${query}` : ''}`),
   executions: (query = '') => request(`/api/v1/executions${query ? `?${query}` : ''}`),
+  pullRequests: () => request('/api/v1/pull-requests'),
   repositories: (installationId) => request(`/api/v1/github/repositories?installation_id=${installationId}`),
   discoverIssues: () => request('/api/v1/issues/discover', { method: 'POST' }),
   selectRepository: (repoId, enabled) => request(`/api/v1/github/repositories/${repoId}/selection`, {
@@ -29,4 +30,9 @@ export const api = {
   reviewPlan: (executionId, decision) => request(`/api/v1/executions/${executionId}/plan-review`, {
     method: 'POST', body: JSON.stringify(decision),
   }),
+  reviewChanges: (executionId, decision) => request(`/api/v1/executions/${executionId}/changes-review`, {
+    method: 'POST', body: JSON.stringify(decision),
+  }),
+  retryExecution: (executionId) => request(`/api/v1/executions/${executionId}/retry`, { method: 'POST' }),
+  retryPullRequest: (executionId) => request(`/api/v1/executions/${executionId}/pull-request/retry`, { method: 'POST' }),
 };

@@ -1,56 +1,96 @@
 # Autonomous GitHub Developer Agent
 
-Approval-first GitHub issue agent. Phases 1–4 provide the FastAPI/PostgreSQL foundation, GitHub App installation and repository selection, open-issue discovery/polling, and a LangGraph issue-analysis workflow that pauses for human plan review. Repository exploration, code changes, isolated test execution, PR creation, and the React dashboard are later phases.
+An approval-first agent that discovers GitHub issues, analyzes them with Groq, inspects repository code, proposes a patch, runs detected tests in a restricted Docker container, and can open a pull request after a human approves the change.
 
-## Architecture and delivery plan
+The application uses React + Vite, FastAPI, PostgreSQL, LangGraph checkpoints, the GitHub App API, and the Groq OpenAI-compatible API. No OpenAI API key is used.
 
-FastAPI routes call modular GitHub and agent services. PostgreSQL stores repository, issue, execution, approval, and audit state. LangGraph checkpoints analysis threads in PostgreSQL. GitHub issues, comments, and repository files are untrusted data and cannot override system instructions. Repository code will only run in a constrained Docker sandbox in a later phase. Human approval gates every code change and PR.
+## Workflow
 
-1. Backend foundation and database (complete)
-2. Secure GitHub connection and repository selection (complete)
-3. Issue discovery and persistence (complete)
-4. LangGraph issue analysis and plan-review pause (complete; needs a Groq API key to run a real analysis)
-5. Repository exploration and patch generation
-6. Docker-isolated testing
-7. Approval workflow and PR creation
-8. React dashboard (first functional UI is available)
-9. Integration and deployment validation
+1. Install the GitHub App and select repositories.
+2. Discover open issues through signed GitHub issue webhooks (optional) and scheduled polling.
+3. Start analysis from the Issues page. Groq returns a structured issue analysis and preliminary plan.
+4. Approve or reject that plan. Approval allows the agent to inspect source files and generate a patch; it does not publish code.
+5. Review the evidence, full diff, and actual isolated test output in **Approvals** or **Agent activity**.
+6. Approve the diff to create a branch, commit, and pull request, or reject it. The agent never merges a PR.
 
-## Start and update the local stack
+If tests fail or no supported test suite is found, the dashboard asks for explicit acknowledgement before it will accept change approval. The PR body reports test status. GitHub write permissions are required for the final stage.
 
-Requirements: Docker Desktop with Compose. From the project root:
+## Start locally
+
+Requirements: Docker Desktop with Compose v2. From the project root:
 
 ```powershell
+# Only if you do not already have a configured .env:
+Copy-Item .env.example .env
+# Set the values described below in .env
 docker compose up --build -d
 docker compose exec api alembic upgrade head
 ```
 
-Open `http://localhost:3000` for the React dashboard, `http://localhost:8000/docs` for API operations, or `http://localhost:8000/api/v1/health` for service health. Run backend tests with `docker compose exec api python -m pytest -q`.
+Open the dashboard at `http://localhost:3000`, API docs at `http://localhost:8000/docs`, or health at `http://localhost:8000/api/v1/health`. The frontend development server is available with `npm install` and `npm run dev` from `frontend` at `http://localhost:5173`.
 
-For frontend development with Vite hot reload, keep the backend stack running, then run `npm install` and `npm run dev` from `frontend`. Open `http://localhost:5173`; Vite proxies `/api` requests to the local backend.
+## Configuration
 
-## GitHub App connection
+Set these local values in `.env`:
 
-The GitHub App is installed for the local account and repository selection is kept in PostgreSQL. The App has read-only issue permission for discovery; no write permission is required in this phase. The App setup URL is `http://localhost:8000/api/v1/github/callback`.
+| Variable | Purpose |
+| --- | --- |
+| `POSTGRES_PASSWORD` | A unique local database password. |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | GitHub App identity. |
+| `GITHUB_APP_PRIVATE_KEY_PATH` | Private key path inside the API container; Compose mounts `./secrets/github-app.pem` read-only. |
+| `GITHUB_STATE_SECRET` | Long random value that signs the GitHub installation state cookie. |
+| `GROQ_API_KEY` | Required for issue analysis and patch generation. Keep it private. |
+| `GROQ_MODEL` | Groq model supporting strict structured output; default is `openai/gpt-oss-20b`. |
+| `GITHUB_WEBHOOK_SECRET` | Optional webhook signature secret. Polling works without it. |
+| `ISSUE_POLL_INTERVAL_SECONDS` | Scheduled polling interval; minimum 30 seconds. |
 
-The private key is stored in the git-ignored `secrets/github-app.pem` file and mounted read-only into the API container. `.env` contains the App ID, App slug, a locally generated state secret, and the key-file path. Keep `.env` and the key private. GitHub installation tokens are minted server-side as needed and are not persisted or returned.
+Never commit `.env`, private keys, or credentials. `.gitignore` excludes them.
 
-## Issue discovery
+## GitHub App permissions
 
-Only repositories explicitly selected for this agent are polled. Discovery fetches open issues, labels, descriptions, comments, and selected metadata. Pull requests returned by GitHub's Issues API are excluded. Repeated discovery updates existing issues instead of creating duplicates. Scheduled polling runs every 300 seconds by default; change `ISSUE_POLL_INTERVAL_SECONDS` in `.env` (minimum 30 seconds).
+Request only:
 
-Use `POST /api/v1/issues/discover` in `/docs` to sync selected repositories now. `GET /api/v1/issues` lists the locally stored issues. The first real sync of `raghav-sharma-01/ASSIGNMENT-CHATBOT` completed successfully and found zero open issues, so the issue list is currently empty. No sample issues are inserted.
+- Repository metadata: read
+- Issues: read
+- Contents: read and write
+- Pull requests: read and write
 
-## Issue analysis and approval
+The read permissions support repository selection and issue discovery. Contents and Pull requests write permissions are used only after you approve the generated change. After changing App permissions in GitHub, save the settings and update/reinstall the App for the selected repository. The connection screen explains these requirements.
 
-Set `GROQ_API_KEY` in the local `.env` file to enable analysis. `GET /api/v1/agents/status` reports whether it is configured. Without the key, `POST /api/v1/executions` returns a setup error and no analysis is claimed. The default model is `openai/gpt-oss-20b`, which supports Groq strict structured outputs; change it with `GROQ_MODEL` only to a Groq model supporting JSON Schema output.
+The App installation callback is `http://localhost:8000/api/v1/github/callback`. Configure the App's webhook URL as `https://<your-secure-tunnel>/api/v1/github/webhook`, subscribe to **Issues**, **Issue comments**, and **Pull requests** events, and set the same webhook secret in `.env`. A public HTTPS tunnel is needed for webhooks during local development. Without one, scheduled polling remains active for issue discovery; PR status updates remain available through the webhook when enabled.
 
-Start analysis from `/docs` with `POST /api/v1/executions` and body `{"issue_id":"<local issue UUID>"}`. Poll `GET /api/v1/executions/{execution_id}`. LangGraph saves a PostgreSQL checkpoint and pauses at `awaiting_plan_approval`. Approve or reject the preliminary plan with `POST /api/v1/executions/{execution_id}/plan-review` and body `{"decision":"approve","comment":"..."}` (or `reject`). Approval advances only to the pending repository-exploration stage; code is not changed in Phase 4.
+## Tests and sandbox
 
-## Security and current limits
+Run backend tests:
 
-The app API has no user login yet; keep it bound to localhost and do not expose it publicly. Approval records currently have no authenticated user identity. Groq receives issue text and comments for analysis; those fields are untrusted input. Repository code execution and GitHub write operations are not implemented. No issue analysis can run until a Groq API key is configured.
+```powershell
+docker compose exec api python -m pytest -q
+```
 
-## Frontend dashboard
+Before any repository test runs, source is copied into a separate disposable container with network disabled, no host filesystem mounts, a non-root user, dropped Linux capabilities, process/memory/CPU limits, bounded workspace/tmpfs space, and a hard time limit. Its writable container layer is discarded when the test ends. The test process receives no GitHub token, Groq key, database URL, or Docker socket. The API requires Docker Desktop's local Docker socket to launch these containers.
 
-The React dashboard reads live API data for service health, GitHub installations, authorized repositories, issues, agent executions, and plan approvals. It includes repository selection, manual issue discovery, issue detail and discussion views, and approve/reject controls for preliminary plans. Empty data is shown as an empty state; the UI does not generate sample metrics or issues. API errors appear in the dashboard with a retry action.
+Python pytest runs in the project API image. Node, Go, and Rust test images may be selected with `SANDBOX_NODE_IMAGE`, `SANDBOX_GO_IMAGE`, and `SANDBOX_RUST_IMAGE`; pull the selected image before starting a workflow. The agent does not run arbitrary setup/install scripts or download dependencies into the sandbox. Missing dependencies are reported as test failures for review, not as passes.
+
+Default sandbox limits are 1 GB memory, 1 CPU, 128 processes, and 180 seconds. Adjust `SANDBOX_MEMORY_LIMIT`, `SANDBOX_CPU_LIMIT`, and `SANDBOX_PROCESS_LIMIT` only for a trusted local installation.
+
+## Dashboard and API
+
+The dashboard displays live service status, repository selection, issues, workflow logs, repository evidence, generated diffs, test output, approval checkpoints, and created PR links. It uses real backend data and explicit empty states.
+
+Key routes:
+
+- `POST /api/v1/issues/discover`
+- `POST /api/v1/executions`
+- `POST /api/v1/executions/{id}/plan-review`
+- `POST /api/v1/executions/{id}/changes-review`
+- `GET /api/v1/executions/{id}`
+- `POST /api/v1/executions/{id}/retry`
+- `POST /api/v1/executions/{id}/pull-request/retry`
+- `GET /api/v1/pull-requests`
+- `POST /api/v1/github/webhook`
+
+## Security and deployment limits
+
+This repository is a local-development application, not a hardened multi-user production service. The API currently has no user login or per-user authorization. Compose binds the dashboard, API, and database to localhost. Do not publish these ports or expose the app to the internet. Mounting the Docker socket gives the API container control over the local Docker daemon; run this only on a machine you trust. Use a dedicated host and add authentication, audit/retention controls, and managed secret storage before any shared or public deployment.
+
+Issue descriptions, comments, and repository files are untrusted model input. The agent caps repository/archive/context/patch size, rejects protected paths, only changes inspected source files (or creates files in existing directories), and never merges pull requests. A human plan approval gates repository analysis and patch generation; a separate human diff approval gates branch and PR creation.

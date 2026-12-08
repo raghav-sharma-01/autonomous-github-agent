@@ -10,3 +10,4 @@ PyJWT[crypto]>=2.9,<3
 langgraph>=0.2,<1
 langgraph-checkpoint-postgres>=2,<4
 openai>=1.50,<2
+docker>=7.1,<8

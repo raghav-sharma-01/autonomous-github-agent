@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -18,6 +18,7 @@ from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models import GitHubConnection, Repository
 from app.services.github_app import app_jwt, github_json, installation_token
+from app.services.issue_discovery import process_issue_webhook, process_pull_request_webhook
 
 router = APIRouter(prefix="/github", tags=["github"])
 STATE_COOKIE = "github_install_state"
@@ -156,3 +157,46 @@ def set_repository_selection(github_repo_id: int, selection: RepositorySelection
     repository.is_enabled = selection.enabled
     db.commit()
     return {"github_repo_id": repository.github_repo_id, "full_name": repository.full_name, "selected": repository.is_enabled}
+
+
+@router.post("/webhook", status_code=202)
+async def receive_github_webhook(request: Request, background_tasks: BackgroundTasks):
+    if not settings.github_webhook_secret:
+        raise HTTPException(status_code=503, detail="GitHub webhook secret is not configured.")
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > 2_000_000:
+        raise HTTPException(status_code=413, detail="GitHub webhook payload is too large.")
+    body = await request.body()
+    if len(body) > 2_000_000:
+        raise HTTPException(status_code=413, detail="GitHub webhook payload is too large.")
+    signature = request.headers.get("x-hub-signature-256", "")
+    expected = "sha256=" + hmac.new(settings.github_webhook_secret.encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=401, detail="GitHub webhook signature is invalid.")
+    event = request.headers.get("x-github-event", "")
+    if event not in {"issues", "issue_comment", "pull_request"}:
+        return {"received": True, "processed": False, "reason": "event_not_used"}
+    try:
+        payload = await request.json()
+        repo_id = int(payload["repository"]["id"])
+        installation_id = int(payload["installation"]["id"])
+        action = str(payload.get("action") or "")
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(status_code=400, detail="GitHub webhook payload is incomplete.")
+    if event in {"issues", "issue_comment"}:
+        try:
+            issue_number = int(payload["issue"]["number"])
+            issue_state = str(payload["issue"].get("state") or "open")
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(status_code=400, detail="GitHub issue webhook payload is incomplete.")
+        background_tasks.add_task(process_issue_webhook, repo_id, installation_id, action, issue_number, issue_state)
+    else:
+        try:
+            pull_request = payload["pull_request"]
+            github_pr_id = int(pull_request["id"])
+            merged = bool(pull_request.get("merged"))
+            pr_state = str(pull_request.get("state") or "open")
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(status_code=400, detail="GitHub pull request webhook payload is incomplete.")
+        background_tasks.add_task(process_pull_request_webhook, repo_id, installation_id, github_pr_id, action, merged, pr_state)
+    return {"received": True, "processed": True}

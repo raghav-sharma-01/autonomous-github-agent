@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
-from app.models import AgentExecution, GitHubConnection, Issue, Repository
+from app.models import AgentExecution, ExecutionLog, GitHubConnection, Issue, PullRequest, Repository
 from app.services.github_app import github_json, installation_token
 
 logger = logging.getLogger(__name__)
@@ -143,3 +143,51 @@ def poll_enabled_repositories() -> None:
             except Exception as exc:
                 # The repository row holds a sanitized last-error summary; never log credentials.
                 logger.warning("Issue polling failed for %s: %s", repository.full_name, getattr(exc, "detail", "poll failed"))
+
+
+def process_issue_webhook(github_repo_id: int, installation_id: int, action: str,
+                          issue_number: int | None = None, issue_state: str | None = None) -> None:
+    if action not in {"opened", "reopened", "edited", "labeled", "unlabeled", "created", "deleted", "closed"}:
+        return
+    with SessionLocal() as db:
+        repository = db.scalar(select(Repository).where(
+            Repository.github_repo_id == github_repo_id,
+            Repository.is_enabled.is_(True),
+        ))
+        if repository is None:
+            return
+        connection = db.get(GitHubConnection, repository.github_connection_id) if repository.github_connection_id else None
+        if connection is None or connection.installation_id != installation_id:
+            logger.warning("Ignored signed issue webhook with a mismatched installation for repo id %s.", github_repo_id)
+            return
+        if issue_state == "closed" and issue_number:
+            issue = db.scalar(select(Issue).where(Issue.repository_id == repository.id, Issue.number == issue_number))
+            if issue:
+                issue.state = "closed"
+                issue.metadata_json = {**(issue.metadata_json or {}), "closed_at": datetime.now(timezone.utc).isoformat()}
+                db.commit()
+            return
+        try:
+            sync_repository_issues(db, repository)
+        except Exception as exc:
+            logger.warning("Issue webhook sync failed for %s: %s", repository.full_name,
+                           getattr(exc, "detail", "sync failed"))
+
+
+def process_pull_request_webhook(github_repo_id: int, installation_id: int, github_pr_id: int,
+                                 action: str, merged: bool, state: str) -> None:
+    if action not in {"opened", "reopened", "closed", "edited", "synchronize", "ready_for_review", "converted_to_draft"}:
+        return
+    with SessionLocal() as db:
+        pull_request = db.scalar(select(PullRequest).where(PullRequest.github_pr_id == github_pr_id))
+        execution = db.get(AgentExecution, pull_request.execution_id) if pull_request else None
+        issue = db.get(Issue, execution.issue_id) if execution else None
+        repository = db.get(Repository, issue.repository_id) if issue else None
+        connection = db.get(GitHubConnection, repository.github_connection_id) if repository and repository.github_connection_id else None
+        if not repository or repository.github_repo_id != github_repo_id or not connection or connection.installation_id != installation_id:
+            return
+        pull_request.status = "merged" if merged else state
+        db.add(ExecutionLog(execution_id=execution.id, stage="pull_request_webhook",
+                            message=f"GitHub reported pull request status: {pull_request.status}.",
+                            details={"action": action, "status": pull_request.status}))
+        db.commit()

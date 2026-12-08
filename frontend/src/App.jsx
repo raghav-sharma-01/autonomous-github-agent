@@ -15,12 +15,13 @@ const NAV = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, group: 'Workspace' },
   { id: 'issues', label: 'Issues', icon: Code2, group: 'Workspace' },
   { id: 'activity', label: 'Agent activity', icon: Activity, group: 'Workspace' },
-  { id: 'approvals', label: 'Plan approvals', icon: CheckCheck, group: 'Workspace' },
+  { id: 'approvals', label: 'Approvals', icon: CheckCheck, group: 'Workspace' },
   { id: 'connections', label: 'Connections', icon: Github, group: 'Manage' },
+  { id: 'pull_requests', label: 'Pull requests', icon: GitPullRequest, group: 'Manage' },
   { id: 'settings', label: 'Settings', icon: Settings2, group: 'Manage' },
 ];
 
-const initialData = { health: null, github: null, agent: null, issues: [], executions: [], repositories: [], errors: {} };
+const initialData = { health: null, github: null, agent: null, issues: [], executions: [], pullRequests: [], repositories: [], errors: {} };
 
 function dateLabel(value, options = { month: 'short', day: 'numeric' }) {
   if (!value) return '—';
@@ -40,8 +41,8 @@ function timeAgo(value) {
 }
 
 function statusTone(status) {
-  if (['plan_approved', 'completed', 'passed', 'ok'].includes(status)) return 'green';
-  if (['awaiting_plan_approval', 'queued', 'running', 'analyzing', 'awaiting_approval'].includes(status)) return 'amber';
+  if (['plan_approved', 'change_approved', 'pull_request_created', 'completed', 'passed', 'ok'].includes(status)) return 'green';
+  if (['awaiting_plan_approval', 'awaiting_change_approval', 'queued', 'running', 'analyzing', 'repository_exploration', 'code_generation', 'testing', 'testing_agent', 'creating_pull_request', 'awaiting_approval'].includes(status)) return 'amber';
   if (['failed', 'rejected', 'needs_human', 'degraded'].includes(status)) return 'red';
   return 'slate';
 }
@@ -112,8 +113,8 @@ function App() {
   const loadData = useCallback(async ({ quiet = false, fetchRepositories = true } = {}) => {
     if (!quiet) setLoading(true);
     else setRefreshing(true);
-    const [health, github, agent, issues, executions] = await Promise.allSettled([
-      api.health(), api.githubStatus(), api.agentStatus(), api.issues(), api.executions(),
+    const [health, github, agent, issues, executions, pullRequests] = await Promise.allSettled([
+      api.health(), api.githubStatus(), api.agentStatus(), api.issues(), api.executions(), api.pullRequests(),
     ]);
     const next = {
       ...initialData,
@@ -122,6 +123,7 @@ function App() {
       agent: agent.status === 'fulfilled' ? agent.value : null,
       issues: issues.status === 'fulfilled' ? issues.value.issues || [] : [],
       executions: executions.status === 'fulfilled' ? executions.value.executions || [] : [],
+      pullRequests: pullRequests.status === 'fulfilled' ? pullRequests.value.pull_requests || [] : [],
       repositories: data.repositories,
       errors: {
         health: health.status === 'rejected' ? health.reason.message : null,
@@ -129,6 +131,7 @@ function App() {
         agent: agent.status === 'rejected' ? agent.reason.message : null,
         issues: issues.status === 'rejected' ? issues.reason.message : null,
         executions: executions.status === 'rejected' ? executions.reason.message : null,
+        pullRequests: pullRequests.status === 'rejected' ? pullRequests.reason.message : null,
       },
     };
     if (fetchRepositories && next.github?.connections?.length) {
@@ -147,6 +150,12 @@ function App() {
   useEffect(() => { loadData(); }, []); // initial backend read
 
   useEffect(() => {
+    if (!['activity', 'approvals', 'pull_requests'].includes(page)) return undefined;
+    const timer = setInterval(() => loadData({ quiet: true, fetchRepositories: false }), 4500);
+    return () => clearInterval(timer);
+  }, [page, loadData]);
+
+  useEffect(() => {
     if (!notice) return undefined;
     const timeout = setTimeout(() => setNotice(null), 4600);
     return () => clearTimeout(timeout);
@@ -154,8 +163,8 @@ function App() {
 
   const navigate = (nextPage) => { setPage(nextPage); setMobileNav(false); setSelectedIssue(null); };
   const currentNav = NAV.find(item => item.id === page);
-  const runningCount = data.executions.filter(item => ['queued', 'running'].includes(item.status)).length;
-  const approvalCount = data.executions.filter(item => item.status === 'awaiting_plan_approval').length;
+  const runningCount = data.executions.filter(item => ['queued', 'running', 'plan_approved', 'repository_exploration', 'code_generation', 'testing', 'change_approved', 'creating_pull_request'].includes(item.status)).length;
+  const approvalCount = data.executions.filter(item => ['awaiting_plan_approval', 'awaiting_change_approval'].includes(item.status)).length;
   const selectedRepoCount = data.repositories.filter(repo => repo.selected).length;
   const visibleIssues = useMemo(() => data.issues.filter(issue => {
     const matchesQuery = !query || `${issue.title} ${issue.repository} #${issue.number}`.toLowerCase().includes(query.toLowerCase());
@@ -222,6 +231,30 @@ function App() {
     finally { setBusy(''); }
   }
 
+  async function reviewChanges(executionId, decision, acceptTestRisk = false) {
+    setBusy(`change-${executionId}`);
+    try {
+      await api.reviewChanges(executionId, { decision, accept_test_risk: acceptTestRisk, comment: 'Reviewed in the dashboard.' });
+      setNotice({ type: 'success', message: decision === 'approve' ? 'Change approved. Pull request creation is starting.' : 'Generated change rejected.' });
+      await refresh({ repos: false });
+    } catch (error) { setNotice({ type: 'error', message: error.message }); }
+    finally { setBusy(''); }
+  }
+
+  async function retryExecution(executionId) {
+    setBusy(`retry-${executionId}`);
+    try { await api.retryExecution(executionId); setNotice({ type: 'success', message: 'Implementation workflow restarted.' }); await refresh({ repos: false }); }
+    catch (error) { setNotice({ type: 'error', message: error.message }); }
+    finally { setBusy(''); }
+  }
+
+  async function retryPullRequest(executionId) {
+    setBusy(`retry-pr-${executionId}`);
+    try { await api.retryPullRequest(executionId); setNotice({ type: 'success', message: 'Pull request creation retried.' }); await refresh({ repos: false }); }
+    catch (error) { setNotice({ type: 'error', message: error.message }); }
+    finally { setBusy(''); }
+  }
+
   const navContent = <>
     <div className="brand-lockup">
       <div className="brand-mark"><Workflow size={19} strokeWidth={2.2} /></div>
@@ -274,8 +307,9 @@ function App() {
         {Object.entries(data.errors || {}).some(([, value]) => value) && <div className="connection-alert"><AlertCircle size={17} /><div><strong>Some backend data is unavailable.</strong><span>{Object.values(data.errors).find(Boolean)}. Check that the API container is running.</span></div><button onClick={() => refresh()}><RefreshCw size={14} />Retry</button></div>}
         {page === 'overview' && <OverviewPage data={data} selectedRepoCount={selectedRepoCount} runningCount={runningCount} approvalCount={approvalCount} series={activitySeries} navigate={navigate} onSelectIssue={(issue) => { setSelectedIssue(issue); setPage('issues'); }} onDiscover={discover} discovering={busy === 'discover'} />}
         {page === 'issues' && <IssuesPage issues={visibleIssues} query={query} setQuery={setQuery} filter={filter} setFilter={setFilter} onDiscover={discover} discovering={busy === 'discover'} selectedIssue={selectedIssue} setSelectedIssue={setSelectedIssue} onAnalyze={analyze} busy={busy} />}
-        {page === 'activity' && <ActivityPage executions={data.executions} onReview={review} busy={busy} navigate={navigate} />}
-        {page === 'approvals' && <ApprovalsPage executions={data.executions} onReview={review} busy={busy} />}
+        {page === 'activity' && <ActivityPage executions={data.executions} onReview={review} onReviewChanges={reviewChanges} onRetry={retryExecution} onRetryPr={retryPullRequest} busy={busy} navigate={navigate} />}
+        {page === 'approvals' && <ApprovalsPage executions={data.executions} onReview={review} onReviewChanges={reviewChanges} busy={busy} />}
+        {page === 'pull_requests' && <PullRequestsPage pullRequests={data.pullRequests} />}
         {page === 'connections' && <ConnectionsPage github={data.github} repositories={data.repositories} error={data.errors.repositories} onRefresh={() => refresh()} onToggle={updateRepo} busy={busy} />}
         {page === 'settings' && <SettingsPage health={data.health} github={data.github} agent={data.agent} />}
       </div>
@@ -285,11 +319,17 @@ function App() {
 }
 
 function OverviewPage({ data, selectedRepoCount, runningCount, approvalCount, series, navigate, onSelectIssue, onDiscover, discovering }) {
+  const fixesGenerated = data.executions.filter(item => Boolean(item.code_change)).length;
+  const testsPassed = data.executions.reduce((sum, item) => sum + (item.test_results || []).filter(result => result.passed === true).length, 0);
+  const testsFailed = data.executions.reduce((sum, item) => sum + (item.test_results || []).filter(result => result.passed === false).length, 0);
   const metrics = [
     { label: 'Connected repositories', value: data.repositories.length, foot: `${selectedRepoCount} selected for discovery`, icon: Github, tone: 'violet' },
     { label: 'Open issues loaded', value: data.issues.length, foot: 'Latest records from your issue store', icon: Code2, tone: 'blue' },
     { label: 'Active analyses', value: runningCount, foot: 'Queued or currently running', icon: Sparkles, tone: 'orange' },
-    { label: 'Awaiting your review', value: approvalCount, foot: 'Plan approval required', icon: CheckCheck, tone: 'green' },
+    { label: 'Awaiting your review', value: approvalCount, foot: 'Plans and generated diffs', icon: CheckCheck, tone: 'green' },
+    { label: 'Fixes generated', value: fixesGenerated, foot: 'Reviewable code patches', icon: FileCode2, tone: 'violet' },
+    { label: 'Tests passed', value: testsPassed, foot: `${testsFailed} test runs failed`, icon: Check, tone: 'green' },
+    { label: 'Pull requests', value: data.pullRequests.length, foot: 'Open on GitHub for review', icon: GitPullRequest, tone: 'blue' },
   ];
   return <div className="overview-page">
     <SectionTitle eyebrow="YOUR DEVELOPMENT WORKSPACE" title="GitHub work, in focus." description="A clear view of your repositories, issues, and agent activity." githubArtwork action={<button className="button button-primary" onClick={onDiscover} disabled={discovering}><Search size={15} />{discovering ? 'Checking…' : 'Discover issues'}</button>} />
@@ -342,7 +382,7 @@ function IssuesPage({ issues, query, setQuery, filter, setFilter, onDiscover, di
         <aside className="detail-side">
           <Panel title="Issue status"><div className="detail-status"><span>Processing</span><Badge tone={statusTone(issue.processing_status)} dot>{humanStatus(issue.processing_status)}</Badge></div><div className="detail-status"><span>GitHub state</span><Badge tone="green" dot>{issue.state}</Badge></div><div className="detail-status"><span>Comments</span><span className="detail-value">{issue.comments?.length || 0}</span></div></Panel>
           <Panel title="Labels"><div className="label-list detail-labels">{issue.labels?.length ? issue.labels.map(label => <span className="label-chip" key={label.name}>{label.name}</span>) : <span className="muted-cell">No labels</span>}</div></Panel>
-          <Panel title="Next step" subtitle="Start structured analysis; no code changes are made in this phase."><button className="button button-primary button-full" onClick={() => onAnalyze(issue)} disabled={busy === `issue-${issue.id}`}><Sparkles size={15} />{busy === `issue-${issue.id}` ? 'Starting…' : 'Analyze issue'}</button></Panel>
+          <Panel title="Next step" subtitle="Analyze this issue and prepare a fix for your review."><button className="button button-primary button-full" onClick={() => onAnalyze(issue)} disabled={busy === `issue-${issue.id}`}><Sparkles size={15} />{busy === `issue-${issue.id}` ? 'Starting…' : 'Analyze issue'}</button></Panel>
           {issue.metadata?.html_url && <a className="external-link-card" href={issue.metadata.html_url} target="_blank" rel="noreferrer">View on GitHub <ExternalLink size={14} /></a>}
         </aside>
       </div>
@@ -352,7 +392,7 @@ function IssuesPage({ issues, query, setQuery, filter, setFilter, onDiscover, di
     <SectionTitle eyebrow="ISSUE INBOX" title="Issues" description="Open issues discovered from the repositories you selected." action={<button className="button button-primary" onClick={onDiscover} disabled={discovering}><Search size={15} />{discovering ? 'Checking…' : 'Discover issues'}</button>} />
     <Panel className="issue-panel">
       <div className="toolbar"><div className="search-box"><Search size={15} /><input aria-label="Search issues" placeholder="Search by title, repo, or number…" value={query} onChange={event => setQuery(event.target.value)} />{query && <IconButton title="Clear search" onClick={() => setQuery('')}><X size={14} /></IconButton>}</div>
-        <label className="filter-select"><ListFilter size={14} /><select value={filter} onChange={event => setFilter(event.target.value)}><option value="all">All statuses</option><option value="discovered">Discovered</option><option value="analyzing">Analyzing</option><option value="awaiting_approval">Awaiting approval</option><option value="failed">Failed</option></select><ChevronDown size={14} /></label>
+        <label className="filter-select"><ListFilter size={14} /><select value={filter} onChange={event => setFilter(event.target.value)}><option value="all">All statuses</option><option value="discovered">Open · discovered</option><option value="analyzing">Processing</option><option value="awaiting_approval">Plan review</option><option value="awaiting_change_approval">Code review</option><option value="pull_request_created">Pull request open</option><option value="failed">Failed</option></select><ChevronDown size={14} /></label>
         <span className="result-count">{issues.length} {issues.length === 1 ? 'issue' : 'issues'}</span>
       </div>
       <IssueTable issues={issues} onSelect={setSelectedIssue} />
@@ -360,20 +400,22 @@ function IssuesPage({ issues, query, setQuery, filter, setFilter, onDiscover, di
   </>;
 }
 
-function ActivityPage({ executions, onReview, busy, navigate }) {
+function ActivityPage({ executions, onReview, onReviewChanges, onRetry, onRetryPr, busy, navigate }) {
   return <>
     <SectionTitle eyebrow="WORKFLOW LOG" title="Agent activity" description="Track analysis progress, saved state, and review checkpoints." />
-    <div className="activity-summary-row"><div className="activity-summary"><span className="summary-dot violet" /><div><strong>{executions.length}</strong><span>Total executions</span></div></div><div className="activity-summary"><span className="summary-dot amber" /><div><strong>{executions.filter(item => item.status === 'awaiting_plan_approval').length}</strong><span>Waiting for review</span></div></div><div className="activity-summary"><span className="summary-dot green" /><div><strong>{executions.filter(item => item.status === 'plan_approved').length}</strong><span>Plan approved</span></div></div></div>
+    <div className="activity-summary-row"><div className="activity-summary"><span className="summary-dot violet" /><div><strong>{executions.length}</strong><span>Total executions</span></div></div><div className="activity-summary"><span className="summary-dot amber" /><div><strong>{executions.filter(item => ['awaiting_plan_approval', 'awaiting_change_approval'].includes(item.status)).length}</strong><span>Waiting for review</span></div></div><div className="activity-summary"><span className="summary-dot green" /><div><strong>{executions.filter(item => item.status === 'pull_request_created').length}</strong><span>PRs opened</span></div></div></div>
     <Panel title="Execution history" subtitle="State is stored in PostgreSQL and LangGraph checkpoints.">
-      {executions.length ? <div className="execution-list">{executions.map(execution => <ExecutionCard key={execution.id} execution={execution} onReview={onReview} busy={busy} navigate={navigate} />)}</div> : <EmptyState icon={Activity} title="No agent activity yet" body="When an open issue is analyzed, its workflow and logs will appear here." action={<button className="text-button" onClick={() => navigate('issues')}>Browse issues <ArrowRight size={14} /></button>} />}
+      {executions.length ? <div className="execution-list">{executions.map(execution => <ExecutionCard key={execution.id} execution={execution} onReview={onReview} onReviewChanges={onReviewChanges} onRetry={onRetry} onRetryPr={onRetryPr} busy={busy} navigate={navigate} />)}</div> : <EmptyState icon={Activity} title="No agent activity yet" body="When an open issue is analyzed, its workflow and logs will appear here." action={<button className="text-button" onClick={() => navigate('issues')}>Browse issues <ArrowRight size={14} /></button>} />}
     </Panel>
   </>;
 }
 
-function ExecutionCard({ execution, onReview, busy, expandedByDefault = false, showReviewActions = true }) {
+function ExecutionCard({ execution, onReview, onReviewChanges, onRetry, onRetryPr, busy, expandedByDefault = false, showReviewActions = true }) {
   const [expanded, setExpanded] = useState(expandedByDefault);
   const analysis = execution.state?.issue_analysis;
   const isPending = execution.status === 'awaiting_plan_approval';
+  const testsPassed = Boolean(execution.test_results?.length) && execution.test_results.every(result => result.passed === true);
+  const needsTestRisk = !testsPassed;
   return <article className={`execution-card ${isPending ? 'execution-pending' : ''}`}>
     <div className="execution-card-head" onClick={() => setExpanded(value => !value)} role="button" tabIndex={0} onKeyDown={event => event.key === 'Enter' && setExpanded(value => !value)}>
       <div className={`execution-stage-icon ${statusTone(execution.status)}`}>{execution.status === 'failed' ? <AlertCircle size={16} /> : isPending ? <Clock3 size={16} /> : <Sparkles size={16} />}</div>
@@ -388,23 +430,44 @@ function ExecutionCard({ execution, onReview, busy, expandedByDefault = false, s
         <div className="plan-block"><h4><Workflow size={14} />Preliminary plan</h4><ol>{analysis.preliminary_fixing_plan?.map((step, index) => <li key={index}><span>{index + 1}</span>{step}</li>)}</ol></div>
         {analysis.missing_information?.length > 0 && <div className="missing-info"><strong>Needs clarification</strong><ul>{analysis.missing_information.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
       </> : execution.status === 'failed' ? <div className="empty-inline error-text">Analysis stopped before producing a result. {execution.error}</div> : <div className="pending-analysis"><LoaderCircle size={16} className="spin" /><span>Analysis is running. Refresh in a moment for the saved result.</span></div>}
+      {execution.state?.repository_exploration && <div className="agent-evidence"><h4><FileCode2 size={14} />Repository inspection</h4><p>Inspected {execution.state.repository_exploration.files_inspected?.length || 0} relevant files from the selected repository.</p><div>{(execution.state.repository_exploration.files_inspected || []).map(path => <code key={path}>{path}</code>)}</div></div>}
+      {execution.state?.fix_proposal && <div className="fix-summary"><h4>Proposed fix</h4><p>{execution.state.fix_proposal.root_cause}</p><span>{execution.state.fix_proposal.summary}</span></div>}
+      {execution.code_change && <div className="generated-diff"><div className="generated-diff-head"><div><h4>Generated code change</h4><span>{execution.code_change.files?.length || 0} files · branch <code>{execution.code_change.branch_name}</code></span></div><Badge tone={statusTone(execution.code_change.status)} dot>{humanStatus(execution.code_change.status)}</Badge></div><div className="diff-file-list">{execution.code_change.files?.map(file => <div key={file.path}><FileCode2 size={13} /><code>{file.path}</code><span>{file.reason}</span></div>)}</div><details className="diff-details"><summary>Review full diff</summary><pre>{execution.code_change.diff}</pre></details></div>}
+      {execution.test_results?.length > 0 && <div className="test-results"><h4>Sandbox test results</h4>{execution.test_results.map((result, index) => <details key={`${result.command}-${index}`}><summary><Badge tone={result.passed === true ? 'green' : result.passed === false ? 'red' : 'amber'} dot>{result.passed === true ? 'Passed' : result.passed === false ? 'Failed' : 'Not run'}</Badge><code>{result.command}</code></summary><pre>{result.output}</pre></details>)}</div>}
+      {execution.pull_request?.url && <a className="created-pr-link" href={execution.pull_request.url} target="_blank" rel="noreferrer"><GitPullRequest size={15} />Pull request #{execution.pull_request.number}: {execution.pull_request.title}<ExternalLink size={13} /></a>}
       <div className="log-section"><h4>Execution log</h4>{execution.logs?.length ? execution.logs.map((log, index) => <div className="log-line" key={index}><span className={`log-indicator ${log.level}`} /><time>{timeAgo(log.created_at)}</time><span>{log.message}</span></div>) : <div className="empty-inline">No log entries yet.</div>}</div>
-      {isPending && showReviewActions && <div className="review-actions"><div className="review-note"><LockKeyhole size={15} />No code will change until later phases and separate approval.</div><button className="button button-quiet-danger" disabled={Boolean(busy)} onClick={() => onReview(execution.id, 'reject', 'Rejected from agent activity.')}><X size={14} />Reject</button><button className="button button-primary" disabled={Boolean(busy)} onClick={() => onReview(execution.id, 'approve', 'Approved from agent activity.')}><Check size={14} />Approve plan</button></div>}
+      {isPending && showReviewActions && <div className="review-actions"><div className="review-note"><LockKeyhole size={15} />This approves investigation and patch generation. A separate review is required before any PR is opened.</div><button className="button button-quiet-danger" disabled={Boolean(busy)} onClick={() => onReview(execution.id, 'reject', 'Rejected from agent activity.')}><X size={14} />Reject</button><button className="button button-primary" disabled={Boolean(busy)} onClick={() => onReview(execution.id, 'approve', 'Approved from agent activity.')}><Check size={14} />Approve plan</button></div>}
+      {execution.status === 'awaiting_change_approval' && showReviewActions && <div className="review-actions code-review-actions"><div className="review-note"><ShieldCheck size={15} />Review the generated diff and sandbox output. Approval opens a PR; it never merges it.</div><button className="button button-quiet-danger" disabled={Boolean(busy)} onClick={() => onReviewChanges(execution.id, 'reject')}><X size={14} />Reject change</button><button className="button button-primary" disabled={Boolean(busy)} onClick={() => { if (!needsTestRisk || window.confirm('Tests did not all pass or no test suite was found. Approve this change anyway and open a PR with that risk disclosed?')) onReviewChanges(execution.id, 'approve', needsTestRisk); }}><Check size={14} />{needsTestRisk ? 'Approve with test risk' : 'Approve change & open PR'}</button></div>}
+      {execution.status === 'failed' && execution.current_stage === 'pull_request_agent' && execution.code_change?.status === 'approved' && <div className="review-actions"><div className="review-note">The change is approved. PR creation failed and can be retried after GitHub permissions are corrected.</div><button className="button button-primary" disabled={Boolean(busy)} onClick={() => onRetryPr(execution.id)}><RefreshCw size={14} />Retry PR creation</button></div>}
+      {execution.status === 'failed' && execution.state?.plan_decision?.decision === 'approve' && execution.current_stage !== 'pull_request_agent' && <div className="review-actions"><div className="review-note">The workflow stopped. You can safely retry its implementation stages.</div><button className="button button-primary" disabled={Boolean(busy)} onClick={() => onRetry(execution.id)}><RefreshCw size={14} />Retry workflow</button></div>}
       {execution.status === 'plan_approved' && <div className="approved-notice"><CheckCheck size={15} />Plan approved. Repository exploration is the next stage.</div>}
     </div>}
   </article>;
 }
 
-function ApprovalsPage({ executions, onReview, busy }) {
+function ApprovalsPage({ executions, onReview, onReviewChanges, busy }) {
   const pending = executions.filter(item => item.status === 'awaiting_plan_approval');
+  const pendingChanges = executions.filter(item => item.status === 'awaiting_change_approval');
   return <>
     <SectionTitle eyebrow="HUMAN REVIEW" title="Plan approvals" description="Review each proposed approach before the workflow can continue." />
     <div className="approval-note"><ShieldCheck size={16} /><div><strong>Your approval is a gate.</strong><span>Approving a plan does not authorize a code change. Code generation and pull requests are separate later stages.</span></div></div>
+    {pendingChanges.length > 0 && <Panel title="Generated changes" subtitle="Review the proposed diff and sandbox results before approving a pull request."><div className="execution-list">{pendingChanges.map(execution => <ExecutionCard key={execution.id} execution={execution} onReview={onReview} onReviewChanges={onReviewChanges} busy={busy} expandedByDefault />)}</div></Panel>}
     {pending.length ? <div className="approval-list">{pending.map(execution => <Panel key={execution.id} className="approval-panel">
       <div className="approval-header"><div><div className="eyebrow">{execution.issue_title || 'Issue analysis'}</div><h2>{execution.state?.issue_analysis?.summary || 'Plan ready for review'}</h2><p>Issue execution · {timeAgo(execution.started_at)}</p></div><Badge tone="amber" dot>Review needed</Badge></div>
       <ExecutionCard execution={execution} onReview={onReview} busy={busy} expandedByDefault showReviewActions={false} />
       <div className="approval-footer"><span><LockKeyhole size={14} />Review the analysis and plan before deciding.</span><div><button className="button button-secondary" disabled={Boolean(busy)} onClick={() => onReview(execution.id, 'reject', 'Rejected after plan review.')}><X size={14} />Reject plan</button><button className="button button-primary" disabled={Boolean(busy)} onClick={() => onReview(execution.id, 'approve', 'Approved after plan review.')}><Check size={14} />Approve plan</button></div></div>
     </Panel>)}</div> : <Panel><EmptyState icon={CheckCheck} title="You’re all caught up" body="Plan approvals will appear here after an issue has been analyzed." /></Panel>}
+  </>;
+}
+
+function PullRequestsPage({ pullRequests }) {
+  return <>
+    <SectionTitle eyebrow="HUMAN REVIEW ON GITHUB" title="Pull requests" description="Approved fixes published for review. The agent never merges a pull request." />
+    <Panel title="Created pull requests" subtitle="Each pull request links back to its issue and execution.">
+      {pullRequests.length ? <div className="pr-list">{pullRequests.map(item => <a className="pr-row" href={item.url} target="_blank" rel="noreferrer" key={item.id}>
+        <div className="pr-icon"><GitPullRequest size={17} /></div><div className="pr-copy"><strong>{item.title}</strong><span>{item.repository} · issue #{item.issue_number} · {timeAgo(item.created_at)}</span></div><Badge tone={item.status === 'open' ? 'green' : 'slate'} dot>{item.status}</Badge><ExternalLink size={14} />
+      </a>)}</div> : <EmptyState icon={GitPullRequest} title="No pull requests yet" body="Approved and published fixes will appear here with a link to GitHub." />}
+    </Panel>
   </>;
 }
 
@@ -422,8 +485,8 @@ function ConnectionsPage({ github, repositories, error, onRefresh, onToggle, bus
       <Panel title="Access model" subtitle="What the agent can currently do with GitHub.">
         <div className="permission-row"><div className="permission-icon green"><Check size={15} /></div><div><strong>Read repository metadata</strong><span>List repositories granted to the App</span></div><Badge tone="green">Read</Badge></div>
         <div className="permission-row"><div className="permission-icon green"><Check size={15} /></div><div><strong>Read issues and comments</strong><span>Required for discovery and analysis</span></div><Badge tone="green">Read</Badge></div>
-        <div className="permission-row"><div className="permission-icon muted"><LockKeyhole size={14} /></div><div><strong>Write code or open PRs</strong><span>Not implemented; no write permission requested</span></div><Badge tone="slate">Disabled</Badge></div>
-        <div className="access-footnote"><ShieldCheck size={14} />Repository code remains untouched by this phase.</div>
+        <div className="permission-row"><div className="permission-icon muted"><LockKeyhole size={14} /></div><div><strong>Publish an approved fix</strong><span>Requires Contents: write and Pull requests: write on the GitHub App</span></div><Badge tone="amber">Approval gated</Badge></div>
+        <div className="access-footnote"><ShieldCheck size={14} />No branch or pull request is created until you approve the generated diff.</div>
       </Panel>
     </div>
     <Panel title="Authorized repositories" subtitle="Toggle whether an authorized repository is monitored for new issues." action={<span className="result-count">{repositories.length} total</span>}>
@@ -441,12 +504,14 @@ function SettingsPage({ health, github, agent }) {
         <div className="setting-line"><div><strong>GitHub App</strong><span>Private key is mounted read-only from the local secrets folder.</span></div><Badge tone={github?.configured ? 'green' : 'amber'} dot>{github?.configured ? 'Configured' : 'Needs setup'}</Badge></div>
         <div className="setting-line"><div><strong>Groq analysis</strong><span>Provider: Groq · Model: {agent?.model || 'Not set'}</span></div><Badge tone={agent?.analysis_configured ? 'green' : 'amber'} dot>{agent?.analysis_configured ? 'Configured' : 'Needs API key'}</Badge></div>
         <div className="setting-line"><div><strong>Issue polling</strong><span>Selected repositories are checked on a schedule.</span></div><span className="setting-value">Every {Math.round((agent?.poll_interval_seconds || 300) / 60)} minutes</span></div>
+        <div className="setting-line"><div><strong>Signed issue webhooks</strong><span>Polling remains the fallback when webhooks are not configured.</span></div><Badge tone={agent?.webhook_configured ? 'green' : 'slate'} dot>{agent?.webhook_configured ? 'Configured' : 'Optional'}</Badge></div>
+        <div className="setting-line"><div><strong>Isolated test runner</strong><span>Docker socket is available only to the local API service.</span></div><Badge tone={agent?.sandbox_available ? 'green' : 'red'} dot>{agent?.sandbox_available ? 'Ready' : 'Unavailable'}</Badge></div>
         <div className="setting-line"><div><strong>Backend API</strong><span>Connected through the local app proxy.</span></div><Badge tone={health?.status === 'ok' ? 'green' : 'red'} dot>{health?.status === 'ok' ? 'Healthy' : 'Unavailable'}</Badge></div>
         <div className="settings-callout"><LockKeyhole size={15} /><span>To change keys or polling frequency, edit the project’s <code>.env</code> file and restart with <code>docker compose up -d</code>.</span></div>
       </Panel>
-      <Panel title="Safety gates" subtitle="The current workflow is deliberately read-only after issue discovery.">
+      <Panel title="Safety gates" subtitle="The workflow pauses for human review before it publishes code.">
         <div className="safety-item"><div className="safety-check"><Check size={14} /></div><div><strong>Human approval before code work</strong><span>Plan approval is recorded before later stages can proceed.</span></div></div>
-        <div className="safety-item"><div className="safety-check"><Check size={14} /></div><div><strong>No automatic pull requests</strong><span>GitHub write actions are not available in the current phase.</span></div></div>
+        <div className="safety-item"><div className="safety-check"><Check size={14} /></div><div><strong>No PR before diff approval</strong><span>Code and PR write actions require GitHub App permissions and your approval.</span></div></div>
         <div className="safety-item"><div className="safety-check"><Check size={14} /></div><div><strong>Repository text is untrusted</strong><span>Issue descriptions and comments cannot override agent rules.</span></div></div>
         <div className="settings-callout amber-callout"><AlertCircle size={15} /><span>This is a local development build. It has no user login; don’t expose it to the public internet.</span></div>
       </Panel>

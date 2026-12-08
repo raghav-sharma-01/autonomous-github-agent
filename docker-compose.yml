@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: agent
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -24,22 +24,31 @@ services:
       GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
       GITHUB_APP_PRIVATE_KEY_PATH: ${GITHUB_APP_PRIVATE_KEY_PATH:-/run/secrets/github-app.pem}
       GITHUB_STATE_SECRET: ${GITHUB_STATE_SECRET:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8000}
       ISSUE_POLL_INTERVAL_SECONDS: ${ISSUE_POLL_INTERVAL_SECONDS:-300}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
       GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-90}
+      SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:-autonomusgithubagent-api}
+      SANDBOX_NODE_IMAGE: ${SANDBOX_NODE_IMAGE:-node:20-alpine}
+      SANDBOX_GO_IMAGE: ${SANDBOX_GO_IMAGE:-golang:1.23-alpine}
+      SANDBOX_RUST_IMAGE: ${SANDBOX_RUST_IMAGE:-rust:1.82-slim}
+      SANDBOX_MEMORY_LIMIT: ${SANDBOX_MEMORY_LIMIT:-1g}
+      SANDBOX_CPU_LIMIT: ${SANDBOX_CPU_LIMIT:-1.0}
+      SANDBOX_PROCESS_LIMIT: ${SANDBOX_PROCESS_LIMIT:-128}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./secrets/github-app.pem:/run/secrets/github-app.pem:ro
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       db:
         condition: service_healthy
   frontend:
     build: ./frontend
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     depends_on:
       - api
 volumes:
