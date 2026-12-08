@@ -1,0 +1,32 @@
+async function request(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+  });
+  const contentType = response.headers.get('content-type') || '';
+  const body = contentType.includes('application/json') ? await response.json() : await response.text();
+  if (!response.ok) {
+    const message = typeof body === 'object' ? body?.detail?.message || body?.detail || body?.message : body;
+    throw new Error(typeof message === 'string' ? message : `Request failed (${response.status})`);
+  }
+  return body;
+}
+
+export const api = {
+  health: () => request('/api/v1/health'),
+  githubStatus: () => request('/api/v1/github/status'),
+  agentStatus: () => request('/api/v1/agents/status'),
+  issues: (query = 'limit=200') => request(`/api/v1/issues${query ? `?${query}` : ''}`),
+  executions: (query = '') => request(`/api/v1/executions${query ? `?${query}` : ''}`),
+  repositories: (installationId) => request(`/api/v1/github/repositories?installation_id=${installationId}`),
+  discoverIssues: () => request('/api/v1/issues/discover', { method: 'POST' }),
+  selectRepository: (repoId, enabled) => request(`/api/v1/github/repositories/${repoId}/selection`, {
+    method: 'PUT', body: JSON.stringify({ enabled }),
+  }),
+  startExecution: (issueId) => request('/api/v1/executions', {
+    method: 'POST', body: JSON.stringify({ issue_id: issueId }),
+  }),
+  reviewPlan: (executionId, decision) => request(`/api/v1/executions/${executionId}/plan-review`, {
+    method: 'POST', body: JSON.stringify(decision),
+  }),
+};
