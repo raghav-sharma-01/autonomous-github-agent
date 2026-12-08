@@ -1,7 +1,12 @@
+let csrfToken = '';
+export function setCsrfToken(value) { csrfToken = value || ''; }
+
 async function request(path, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
   const response = await fetch(path, {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(method !== 'GET' && csrfToken ? { 'X-CSRF-Token': csrfToken } : {}), ...(options.headers || {}) },
   });
   const contentType = response.headers.get('content-type') || '';
   const body = contentType.includes('application/json') ? await response.json() : await response.text();
@@ -13,6 +18,8 @@ async function request(path, options = {}) {
 }
 
 export const api = {
+  me: () => request('/api/v1/auth/me'),
+  logout: () => request('/api/v1/auth/logout', { method: 'POST' }),
   health: () => request('/api/v1/health'),
   githubStatus: () => request('/api/v1/github/status'),
   agentStatus: () => request('/api/v1/agents/status'),

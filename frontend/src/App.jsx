@@ -9,7 +9,7 @@ import {
 import {
   Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis,
 } from 'recharts';
-import { api } from './api.js';
+import { api, setCsrfToken } from './api.js';
 
 const NAV = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, group: 'Workspace' },
@@ -109,6 +109,7 @@ function App() {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
   const [busy, setBusy] = useState('');
+  const [account, setAccount] = useState(null);
 
   const loadData = useCallback(async ({ quiet = false, fetchRepositories = true } = {}) => {
     if (!quiet) setLoading(true);
@@ -147,7 +148,10 @@ function App() {
     return next;
   }, [data.repositories]);
 
-  useEffect(() => { loadData(); }, []); // initial backend read
+  useEffect(() => {
+    api.me().then(session => { setAccount(session.user); setCsrfToken(session.csrf_token); return loadData(); })
+      .catch(() => setLoading(false));
+  }, []);
 
   useEffect(() => {
     if (!['activity', 'approvals', 'pull_requests'].includes(page)) return undefined;
@@ -286,6 +290,8 @@ function App() {
 
   if (loading) return <div className="boot-screen"><div className="boot-mark"><Workflow size={21} /></div><div className="boot-spinner"><LoaderCircle size={19} /></div><p>Connecting to your workspace…</p></div>;
 
+  if (!account) return <div className="auth-screen"><div className="auth-card"><div className="boot-mark"><Workflow size={21} /></div><span className="eyebrow">AUTONOMOUS GITHUB AGENT</span><h1>Your GitHub workspace, securely connected.</h1><p>Sign in with GitHub to see your repositories, issues, agent runs, and approvals.</p><a className="button button-primary auth-button" href="/api/v1/auth/github"><Github size={17} />Continue with GitHub</a><small>Your GitHub sign-in stays linked to your own workspace.</small></div></div>;
+
   return <div className="app-shell">
     <div className="ambient-backdrop" aria-hidden="true"><Github size={390} strokeWidth={0.7} /><span className="ambient-orbit ambient-orbit-a" /><span className="ambient-orbit ambient-orbit-b" /></div>
     {mobileNav && <button className="mobile-scrim" onClick={() => setMobileNav(false)} aria-label="Close navigation" />}
@@ -299,7 +305,7 @@ function App() {
           <div className="top-separator" />
           <div className="live-status"><span className={`live-dot ${data.health?.status === 'ok' ? '' : 'offline'}`} />{data.health?.status === 'ok' ? 'System online' : 'System unavailable'}</div>
           <IconButton title="Refresh data" onClick={() => refresh()} className={refreshing ? 'is-spinning' : ''}><RefreshCw size={16} /></IconButton>
-          <button className="avatar-button" title="Local workspace">R</button>
+          <button className="avatar-button" title={`Sign out ${account.login}`} onClick={async () => { await api.logout(); setCsrfToken(''); setAccount(null); setData(initialData); }}>{(account.login || 'G').slice(0, 1).toUpperCase()}</button>
         </div>
       </header>
 

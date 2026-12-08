@@ -5,6 +5,7 @@ from app.api.health import router as health_router
 from app.api.github import router as github_router
 from app.api.issues import router as issues_router
 from app.api.executions import recover_pending_executions, router as executions_router
+from app.api.auth import router as auth_router
 from app.services.polling import issue_poll_loop
 
 
@@ -24,6 +25,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Autonomous GitHub Developer Agent", version="0.2.0", lifespan=lifespan)
 app.include_router(health_router, prefix="/api/v1")
+app.include_router(auth_router, prefix="/api/v1")
 app.include_router(github_router, prefix="/api/v1")
 app.include_router(issues_router, prefix="/api/v1")
 app.include_router(executions_router, prefix="/api/v1")

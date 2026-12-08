@@ -22,12 +22,20 @@ Requirements: Docker Desktop with Compose v2. From the project root:
 ```powershell
 # Only if you do not already have a configured .env:
 Copy-Item .env.example .env
-# Set the values described below in .env
+# Set the values described below in .env. This localhost-only profile retains
+# the legacy database fallback for an existing local volume.
 docker compose up --build -d
 docker compose exec api alembic upgrade head
 ```
 
-Open the dashboard at `http://localhost:3000`, API docs at `http://localhost:8000/docs`, or health at `http://localhost:8000/api/v1/health`. The frontend development server is available with `npm install` and `npm run dev` from `frontend` at `http://localhost:5173`.
+For a deployment behind a local HTTPS reverse proxy, use the production override after filling the required secrets and public HTTPS URL in `.env`:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.production.yml up --build -d
+docker compose exec api alembic upgrade head
+```
+
+Open the dashboard at `http://localhost:3000`. Sign in with GitHub before using the workspace. API docs and health are available at `http://localhost:8000/docs` and `http://localhost:8000/api/v1/health` for local administration.
 
 ## Configuration
 
@@ -39,6 +47,10 @@ Set these local values in `.env`:
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | GitHub App identity. |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | Private key path inside the API container; Compose mounts `./secrets/github-app.pem` read-only. |
 | `GITHUB_STATE_SECRET` | Long random value that signs the GitHub installation state cookie. |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub App OAuth credentials used for user sign-in. |
+| `SESSION_SECRET` | Long random secret used to validate OAuth state. Browser sessions are stored hashed in PostgreSQL and expire after 12 hours. |
+| `APP_BASE_URL` | Browser-visible app origin; use `http://localhost:3000` locally and your HTTPS origin when deployed. |
+| `SECURE_COOKIES` | Set `true` behind HTTPS; keep `false` only for localhost HTTP. |
 | `GROQ_API_KEY` | Required for issue analysis and patch generation. Keep it private. |
 | `GROQ_MODEL` | Groq model supporting strict structured output; default is `openai/gpt-oss-20b`. |
 | `GITHUB_WEBHOOK_SECRET` | Optional webhook signature secret. Polling works without it. |
@@ -57,7 +69,7 @@ Request only:
 
 The read permissions support repository selection and issue discovery. Contents and Pull requests write permissions are used only after you approve the generated change. After changing App permissions in GitHub, save the settings and update/reinstall the App for the selected repository. The connection screen explains these requirements.
 
-The App installation callback is `http://localhost:8000/api/v1/github/callback`. Configure the App's webhook URL as `https://<your-secure-tunnel>/api/v1/github/webhook`, subscribe to **Issues**, **Issue comments**, and **Pull requests** events, and set the same webhook secret in `.env`. A public HTTPS tunnel is needed for webhooks during local development. Without one, scheduled polling remains active for issue discovery; PR status updates remain available through the webhook when enabled.
+Set the GitHub App's **User authorization callback URL** to `http://localhost:3000/api/v1/auth/callback`, and enable the `read:user` and `user:email` sign-in scopes. Set its **Setup URL** to `http://localhost:8000/api/v1/github/callback`. Each signed-in user must install the App separately; the installation is linked to that account and repository queries are scoped to it. Configure a webhook URL only after the app has a public HTTPS endpoint. Without a webhook, scheduled polling remains active for issue discovery.
 
 ## Tests and sandbox
 
@@ -67,7 +79,7 @@ Run backend tests:
 docker compose exec api python -m pytest -q
 ```
 
-Before any repository test runs, source is copied into a separate disposable container with network disabled, no host filesystem mounts, a non-root user, dropped Linux capabilities, process/memory/CPU limits, bounded workspace/tmpfs space, and a hard time limit. Its writable container layer is discarded when the test ends. The test process receives no GitHub token, Groq key, database URL, or Docker socket. The API requires Docker Desktop's local Docker socket to launch these containers.
+Before any repository test runs, source is copied into a separate disposable container with network disabled, no host filesystem mounts, a non-root user, dropped Linux capabilities, process/memory/CPU limits, bounded workspace/tmpfs space, and a hard time limit. Its writable container layer is discarded when the test ends. The test process receives no GitHub token, Groq key, database URL, or Docker socket. The Compose API service intentionally does not mount the host Docker socket. Consequently, the sandbox runner is unavailable in this local profile until a separate isolated runner service is configured; this keeps daemon control out of the API container.
 
 Python pytest runs in the project API image. Node, Go, and Rust test images may be selected with `SANDBOX_NODE_IMAGE`, `SANDBOX_GO_IMAGE`, and `SANDBOX_RUST_IMAGE`; pull the selected image before starting a workflow. The agent does not run arbitrary setup/install scripts or download dependencies into the sandbox. Missing dependencies are reported as test failures for review, not as passes.
 
@@ -91,6 +103,8 @@ Key routes:
 
 ## Security and deployment limits
 
-This repository is a local-development application, not a hardened multi-user production service. The API currently has no user login or per-user authorization. Compose binds the dashboard, API, and database to localhost. Do not publish these ports or expose the app to the internet. Mounting the Docker socket gives the API container control over the local Docker daemon; run this only on a machine you trust. Use a dedicated host and add authentication, audit/retention controls, and managed secret storage before any shared or public deployment.
+The repository now includes GitHub OAuth sign-in, revocable database sessions, CSRF validation on state-changing browser requests, installation ownership, and per-user filtering for repositories, issues, executions, and pull requests. Compose binds the dashboard and API to localhost; the database has no host port. The local profile uses HTTP and therefore `SECURE_COOKIES=false` only for localhost. It is not an internet deployment template: before serving other people, deploy behind a maintained HTTPS reverse proxy, set `APP_BASE_URL` to that HTTPS origin, turn `SECURE_COOKIES=true`, configure exact GitHub OAuth/setup/webhook URLs, replace all secrets with managed secret storage, add backup/restore and operational monitoring, and provide a separate isolated sandbox runner. GitHub App private keys and Groq keys must not be committed or passed into repository test containers. Docker's daemon API is highly privileged; the API service in this Compose file has no Docker socket mount.
+
+For local use, generate unique values for `POSTGRES_PASSWORD`, `GITHUB_STATE_SECRET`, and `SESSION_SECRET` and store them only in `.env`. The localhost-only base Compose file retains `change-me` as a compatibility fallback for an existing local database volume; never use that fallback for any shared deployment. The production override refuses to start without explicit credentials and sets secure cookies.
 
 Issue descriptions, comments, and repository files are untrusted model input. The agent caps repository/archive/context/patch size, rejects protected paths, only changes inspected source files (or creates files in existing directories), and never merges pull requests. A human plan approval gates repository analysis and patch generation; a separate human diff approval gates branch and PR creation.

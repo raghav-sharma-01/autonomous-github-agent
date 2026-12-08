@@ -15,9 +15,10 @@ from app.agents.repository_workflow import create_pull_request, resume_change_re
 from app.api.github import get_db
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.models import AgentExecution, CodeChange, ExecutionLog, Issue, PullRequest, Repository, TestResult
+from app.models import ApprovalRecord, AgentExecution, CodeChange, ExecutionLog, GitHubConnection, Issue, PullRequest, Repository, TestResult, User
+from app.api.auth import require_user, require_csrf
 
-router = APIRouter(tags=["agent executions"])
+router = APIRouter(tags=["agent executions"], dependencies=[Depends(require_csrf)])
 logger = logging.getLogger(__name__)
 
 
@@ -35,6 +36,12 @@ class ChangeReview(BaseModel):
     comment: str | None = Field(default=None, max_length=4000)
     accept_test_risk: bool = False
 
+def owned_execution(db: Session, execution_id: UUID, user: User) -> AgentExecution | None:
+    return db.scalar(select(AgentExecution).join(Issue, AgentExecution.issue_id == Issue.id)
+                     .join(Repository, Issue.repository_id == Repository.id)
+                     .join(GitHubConnection, Repository.github_connection_id == GitHubConnection.id)
+                     .where(AgentExecution.id == execution_id, GitHubConnection.user_id == user.id))
+
 
 @router.get("/agents/status")
 def agent_status() -> dict[str, Any]:
@@ -50,10 +57,10 @@ def agent_status() -> dict[str, Any]:
 
 
 @router.post("/executions", status_code=status.HTTP_202_ACCEPTED)
-def start_execution(request: ExecutionStart, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def start_execution(request: ExecutionStart, background_tasks: BackgroundTasks, user: User = Depends(require_user), db: Session = Depends(get_db)):
     if not settings.groq_api_key:
         raise HTTPException(status_code=503, detail="Issue analysis is unavailable until GROQ_API_KEY is configured.")
-    issue = db.get(Issue, request.issue_id)
+    issue = db.scalar(select(Issue).join(Repository, Issue.repository_id == Repository.id).join(GitHubConnection, Repository.github_connection_id == GitHubConnection.id).where(Issue.id == request.issue_id, GitHubConnection.user_id == user.id))
     if issue is None:
         raise HTTPException(status_code=404, detail="Issue was not found in the local issue store.")
     active = db.scalar(select(AgentExecution).where(
@@ -103,9 +110,10 @@ def list_executions(
     execution_status: str | None = Query(default=None, alias="status", max_length=40),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    statement = select(AgentExecution)
+    statement = select(AgentExecution).join(Issue, AgentExecution.issue_id == Issue.id).join(Repository, Issue.repository_id == Repository.id).join(GitHubConnection, Repository.github_connection_id == GitHubConnection.id).where(GitHubConnection.user_id == user.id)
     if issue_id:
         statement = statement.where(AgentExecution.issue_id == issue_id)
     if execution_status:
@@ -115,8 +123,8 @@ def list_executions(
 
 
 @router.get("/executions/{execution_id}")
-def get_execution(execution_id: UUID, db: Session = Depends(get_db)) -> dict[str, Any]:
-    execution = db.get(AgentExecution, execution_id)
+def get_execution(execution_id: UUID, user: User = Depends(require_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    execution = owned_execution(db, execution_id, user)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution was not found.")
     return execution_payload(db, execution)
@@ -124,8 +132,8 @@ def get_execution(execution_id: UUID, db: Session = Depends(get_db)) -> dict[str
 
 @router.post("/executions/{execution_id}/plan-review")
 def review_plan(execution_id: UUID, review: PlanReview, background_tasks: BackgroundTasks,
-                db: Session = Depends(get_db)) -> dict[str, Any]:
-    execution = db.get(AgentExecution, execution_id)
+                user: User = Depends(require_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    execution = owned_execution(db, execution_id, user)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution was not found.")
     if execution.status != "awaiting_plan_approval":
@@ -134,6 +142,9 @@ def review_plan(execution_id: UUID, review: PlanReview, background_tasks: Backgr
         resume_plan_review(str(execution.id), {"decision": review.decision, "comment": review.comment})
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    db.add(ApprovalRecord(execution_id=execution.id, user_id=user.id, decision=review.decision,
+                          scope="plan", comment=review.comment))
+    db.commit()
     db.refresh(execution)
     if review.decision == "approve":
         background_tasks.add_task(run_implementation_pipeline, str(execution.id))
@@ -142,8 +153,8 @@ def review_plan(execution_id: UUID, review: PlanReview, background_tasks: Backgr
 
 @router.post("/executions/{execution_id}/changes-review", status_code=status.HTTP_202_ACCEPTED)
 def review_changes(execution_id: UUID, review: ChangeReview, background_tasks: BackgroundTasks,
-                   db: Session = Depends(get_db)) -> dict[str, Any]:
-    execution = db.get(AgentExecution, execution_id)
+                   user: User = Depends(require_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    execution = owned_execution(db, execution_id, user)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution was not found.")
     if execution.status != "awaiting_change_approval":
@@ -158,16 +169,19 @@ def review_changes(execution_id: UUID, review: ChangeReview, background_tasks: B
     background_tasks.add_task(resume_change_review, str(execution_id), {
         "decision": review.decision, "comment": review.comment, "accept_test_risk": review.accept_test_risk,
     })
+    db.add(ApprovalRecord(execution_id=execution.id, user_id=user.id, decision=review.decision,
+                          scope="change", comment=review.comment))
+    db.commit()
     return {"execution_id": str(execution_id), "status": "change_review_submitted",
             "message": "Your decision is being recorded; an approved change will proceed to pull request creation."}
 
 
 @router.post("/executions/{execution_id}/pull-request/retry", status_code=status.HTTP_202_ACCEPTED)
-def retry_pull_request(execution_id: UUID, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    execution = db.get(AgentExecution, execution_id)
-    change = db.scalar(select(CodeChange).where(CodeChange.execution_id == execution_id).order_by(CodeChange.created_at.desc()))
+def retry_pull_request(execution_id: UUID, background_tasks: BackgroundTasks, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    execution = owned_execution(db, execution_id, user)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution was not found.")
+    change = db.scalar(select(CodeChange).where(CodeChange.execution_id == execution_id).order_by(CodeChange.created_at.desc()))
     if change is None or change.status != "approved":
         raise HTTPException(status_code=409, detail="The code change must be approved before retrying pull request creation.")
     if db.scalar(select(PullRequest).where(PullRequest.execution_id == execution_id, PullRequest.status == "open")):
@@ -180,8 +194,8 @@ def retry_pull_request(execution_id: UUID, background_tasks: BackgroundTasks, db
 
 
 @router.post("/executions/{execution_id}/retry", status_code=status.HTTP_202_ACCEPTED)
-def retry_implementation(execution_id: UUID, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    execution = db.get(AgentExecution, execution_id)
+def retry_implementation(execution_id: UUID, background_tasks: BackgroundTasks, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    execution = owned_execution(db, execution_id, user)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution was not found.")
     if execution.status != "failed" or execution.current_stage == "pull_request_agent":
@@ -218,8 +232,8 @@ def recover_pending_executions() -> None:
 
 
 @router.get("/pull-requests")
-def list_pull_requests(limit: int = Query(default=100, ge=1, le=200), db: Session = Depends(get_db)):
-    rows = db.scalars(select(PullRequest).order_by(PullRequest.created_at.desc()).limit(limit)).all()
+def list_pull_requests(limit: int = Query(default=100, ge=1, le=200), user: User = Depends(require_user), db: Session = Depends(get_db)):
+    rows = db.scalars(select(PullRequest).join(AgentExecution, PullRequest.execution_id == AgentExecution.id).join(Issue, AgentExecution.issue_id == Issue.id).join(Repository, Issue.repository_id == Repository.id).join(GitHubConnection, Repository.github_connection_id == GitHubConnection.id).where(GitHubConnection.user_id == user.id).order_by(PullRequest.created_at.desc()).limit(limit)).all()
     result = []
     for pull_request in rows:
         execution = db.get(AgentExecution, pull_request.execution_id)

@@ -8,10 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.github import get_db
-from app.models import Issue, Repository
+from app.models import GitHubConnection, Issue, Repository, User
+from app.api.auth import require_user, require_csrf
 from app.services.issue_discovery import sync_repository_issues
 
-router = APIRouter(prefix="/issues", tags=["issues"])
+router = APIRouter(prefix="/issues", tags=["issues"], dependencies=[Depends(require_csrf)])
 
 
 def issue_dict(issue: Issue, repository: Repository) -> dict[str, Any]:
@@ -33,14 +34,14 @@ def issue_dict(issue: Issue, repository: Repository) -> dict[str, Any]:
 
 
 @router.post("/discover")
-def discover_issues(repository_id: UUID | None = None, db: Session = Depends(get_db)) -> dict[str, Any]:
+def discover_issues(repository_id: UUID | None = None, user: User = Depends(require_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     """Fetch open issues from one selected repository, or all selected repositories."""
-    statement = select(Repository).where(Repository.is_enabled.is_(True))
+    statement = select(Repository).join(GitHubConnection, Repository.github_connection_id == GitHubConnection.id).where(Repository.is_enabled.is_(True), GitHubConnection.user_id == user.id)
     if repository_id:
         statement = statement.where(Repository.id == repository_id)
     repositories = db.scalars(statement.order_by(Repository.full_name)).all()
     if repository_id and not repositories:
-        exists = db.get(Repository, repository_id)
+        exists = db.scalar(select(Repository).join(GitHubConnection, Repository.github_connection_id == GitHubConnection.id).where(Repository.id == repository_id, GitHubConnection.user_id == user.id))
         if exists:
             raise HTTPException(status_code=409, detail="Repository is not selected for issue discovery.")
         raise HTTPException(status_code=404, detail="Repository was not found.")
@@ -59,9 +60,10 @@ def list_issues(
     search: str | None = Query(default=None, max_length=200),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    statement = select(Issue, Repository).join(Repository, Issue.repository_id == Repository.id)
+    statement = select(Issue, Repository).join(Repository, Issue.repository_id == Repository.id).join(GitHubConnection, Repository.github_connection_id == GitHubConnection.id).where(GitHubConnection.user_id == user.id)
     if status:
         statement = statement.where(Issue.processing_status == status)
     if repository_id:
@@ -74,9 +76,9 @@ def list_issues(
 
 
 @router.get("/{issue_id}")
-def get_issue(issue_id: UUID, db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_issue(issue_id: UUID, user: User = Depends(require_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     row = db.execute(select(Issue, Repository).join(Repository, Issue.repository_id == Repository.id)
-                     .where(Issue.id == issue_id)).first()
+                     .join(GitHubConnection, Repository.github_connection_id == GitHubConnection.id).where(Issue.id == issue_id, GitHubConnection.user_id == user.id)).first()
     if row is None:
         raise HTTPException(status_code=404, detail="Issue was not found.")
     issue, repository = row
